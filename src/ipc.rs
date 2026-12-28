@@ -2215,6 +2215,12 @@ pub fn set_option(key: &str, value: &str) {
 #[tokio::main(flavor = "current_thread")]
 pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
     remove_preserved_keys(&mut value);
+    // A root CLI command does not start the test: it stores its result in the background, as root
+    // and maybe after the command gave the config back. RustDesk tests when it takes the options or
+    // starts.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _nat = (!USE_USER_MAIN_IPC.with(|x| x.get())).then(CheckTestNatType::new);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
     let connection = connect(1000, "").await;

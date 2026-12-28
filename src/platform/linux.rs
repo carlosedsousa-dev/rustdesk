@@ -3562,6 +3562,8 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     }
     log::info!("Uninstalling service...");
     let cp = switch_service(true);
+    // `systemctl stop` kills this process too: its command line matches the `pkill` of the unit.
+    crate::platform::user_files::give_back();
     let app_name = crate::get_app_name().to_lowercase();
     // systemctl kill rustdesk --tray, execute cp first
     if !run_cmds_privileged(&format!(

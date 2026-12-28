@@ -21,12 +21,17 @@ use std::{
 /// Gives the config and log directories in the home, which this root process may have stored to,
 /// back to the owner of the home when the process exits: some commands do not return.
 pub fn give_back_at_exit() {
-    if unsafe { libc::geteuid() } == 0 {
-        unsafe { libc::atexit(give_back_all) };
+    extern "C" fn at_exit() {
+        give_back();
     }
+    unsafe { libc::atexit(at_exit) };
 }
 
-extern "C" fn give_back_all() {
+/// The same at once.
+pub fn give_back() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
     let home_path = Config::get_home();
     let Ok(home) = File::open(&home_path) else {
         return;
@@ -49,7 +54,7 @@ extern "C" fn give_back_all() {
         let Ok(in_home) = path.strip_prefix(&home_path) else {
             continue;
         };
-        if let Err(err) = give_back(&home, in_home, &owner) {
+        if let Err(err) = give_back_path(&home, in_home, &owner) {
             // Not the logger, whose thread-local buffer is gone by now.
             writeln!(stderr(), "Failed to give back {}: {err}", path.display()).ok();
         }
@@ -59,7 +64,7 @@ extern "C" fn give_back_all() {
 /// Gives what is root's on the way from `home` down to `path` to `owner`. Each step opens the next
 /// name in the directory opened before and follows no link, so that nothing outside the home can be
 /// given away, even if the user replaces a directory meanwhile.
-fn give_back(home: &File, path: &Path, owner: &Metadata) -> Result<()> {
+fn give_back_path(home: &File, path: &Path, owner: &Metadata) -> Result<()> {
     let mut parent = home.try_clone()?;
     for name in path.components() {
         // `..` would leave the home.
