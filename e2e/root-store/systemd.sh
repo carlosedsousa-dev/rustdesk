@@ -14,7 +14,14 @@ mkdir -p $W; export DISPLAY=:9
 say() { echo "[$V] $*" | tee -a $W/summary.txt; }
 u() { sudo -u $N -H env DISPLAY=:9 XDG_RUNTIME_DIR=/run/user/$UID_ "$@"; }
 # In a terminal, as an administrator types it: the child that calls systemctl needs one on stdin.
-tty_run() { local c; printf -v c '%q ' "$@"; script -qefc "$c" /dev/null </dev/null | tr -d '\r'; return ${PIPESTATUS[0]}; }
+# STDIN=eof: the terminal reports the end of its input at once, as no real one does; the child then
+# kills the command it started.
+[ -p $W/never ] || mkfifo $W/never; exec 9<>$W/never
+tty_run() {
+  local c; printf -v c '%q ' "$@"
+  if [ "${STDIN:-open}" = eof ]; then script -qefc "$c" /dev/null </dev/null; else script -qefc "$c" /dev/null <&9; fi | tr -d '\r\0'
+  return ${PIPESTATUS[0]}
+}
 plain() { tty_run sudo -u $N -H env DISPLAY=:9 XDG_RUNTIME_DIR=/run/user/$UID_ sudo "$BIN" "$@"; }
 keep() { tty_run sudo -u $N -H env DISPLAY=:9 XDG_RUNTIME_DIR=/run/user/$UID_ sudo -E "$BIN" "$@"; }
 
@@ -142,6 +149,25 @@ uninstall_service() {
   say "runs that ended by a signal or an error: $s of 10 | runs that left something of root's: $n of 10"
 }
 
+# Does --install-service always start the service, and --uninstall-service always remove it?
+many() {
+  local STDIN i on off n
+  for STDIN in open eof; do
+    say "== 20 x --uninstall-service, --install-service, sudo -E, terminal input: $STDIN =="
+    seed; on=0; off=0; n=0; rm -rf $LOGS
+    for i in $(seq 1 20); do
+      keep --uninstall-service >/dev/null 2>&1; sleep 1
+      [ "$(unit)" = "unit: disabled, inactive" ] && off=$((off + 1)); [ -n "$(rooted)" ] && n=$((n + 1))
+      systemctl disable -q $SVC; systemctl stop $SVC; gone; systemctl reset-failed $SVC 2>/dev/null
+      keep --install-service >/dev/null 2>&1; sleep 1
+      [ "$(unit)" = "unit: enabled, active" ] && on=$((on + 1)); [ -n "$(rooted)" ] && n=$((n + 1))
+      systemctl enable -q $SVC; systemctl start $SVC; wait_ipc; sleep 2
+      [ $V = base ] && chown -R $N:$N $C $H/.local
+    done
+    say "removed: $off of 20 | started: $on of 20 | commands that left something of root's: $n of 40 | how the privileged child ended: $(find $H/.local /root/.local -name '*.log' -exec cat {} + 2>/dev/null | grep -oE 'waitpid status: Ok\((Exited\(Pid\([0-9]+\), -?[0-9]+|Signaled\(Pid\([0-9]+\), [A-Z]+)' | sed -E 's/Pid\([0-9]+\), //; s/waitpid status: Ok\(//' | sort | uniq -c | tr '\n' ';')"
+  done
+}
+
 # --option allow-websocket starts a network test in the background, which stores its result itself,
 # maybe while the command exits. The result differs from the stored one only the first time.
 nat_store() {
@@ -160,5 +186,5 @@ nat_store() {
   done
 }
 
-for s in ${ONLY:-set_id install_service uninstall_service nat_store}; do echo "=========== $(date +%T) $s"; ($s); done
+for s in ${ONLY:-many install_service}; do echo "=========== $(date +%T) $s"; ($s); done
 svc_off
