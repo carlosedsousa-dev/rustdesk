@@ -81,6 +81,7 @@ jobs:
           set -a; eval "$(sed -n '5,$p' e2e/sp/RUN-TEST)"; set +a
           S="$RUNNER_TEMP/s/secret.txt"; W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"
           case "${{ matrix.n }}" in
+          k*) bash e2e/sp/h/key.sh "$S" "$W" "$O";;
           lx*) bash e2e/sp/h/lx2.sh "$S" "$W" "$O";;
           *) bash e2e/sp/h/wan2.sh "$S" "$W" "$O" "${{ matrix.n }}";;
           esac
@@ -146,6 +147,7 @@ jobs:
           set -a; eval "$(sed -n '5,$p' e2e/sp/RUN-TEST)"; set +a
           S="$RUNNER_TEMP/s/secret.txt"; W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"
           case "${{ matrix.n }}" in
+          k*) bash e2e/sp/h/key.sh "$S" "$W" "$O";;
           lx*) bash e2e/sp/h/lx2.sh "$S" "$W" "$O";;
           *) bash e2e/sp/h/wan2.sh "$S" "$W" "$O" "${{ matrix.n }}";;
           esac
