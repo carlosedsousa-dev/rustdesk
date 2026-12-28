@@ -368,6 +368,85 @@ def variant(build):
     log('  late INIT errors on the phone: %d' % count(text, 'chunkInit received in state'))
 
 
+def timed(v, direction):
+    """Seconds from the first data to the finished file for 32 MiB between the phone (host) and a Linux controller."""
+    if direction == 'down':
+        jobs, job = 'write_jobs', {'id': 1, 'remote': SHARED + '/f32.bin', 'to': '/home/ubuntu/recv/x.bin', 'is_remote': True}
+    else:
+        jobs, job = 'read_jobs', {'id': 1, 'remote': SHARED + '/up.bin', 'to': '/work/data/f32.bin', 'is_remote': False}
+    job.update(show_hidden=False, file_num=0, auto_start=True)
+    with open(D + '/run/peer.toml', 'w') as f:
+        f.write("[info]\nusername = 'u'\nhostname = 'phone'\nplatform = 'Android'\n\n[transfer]\n%s = ['%s']\n" % (
+            jobs, json.dumps(job, separators=(',', ':'))))
+    sh('rm -f %s/up.bin*' % PHONE_DIR)
+    x('c1', 'pkill -9 -x rustdesk; rm -rf $HOME/.local/share/logs/RustDesk; mkdir -p $HOME/recv $HOME/.config/rustdesk/peers; '
+            'rm -f $HOME/recv/* /work/run/xw.txt; cat /work/run/peer.toml > $HOME/.config/rustdesk/peers/%s.toml' % MYID)
+    start = 'cd $HOME && exec %s --file-transfer %s --password %s > $HOME/logs/ctl.log 2>&1' % (app(v), MYID, PW)
+    if direction == 'down':
+        xd('c1', 'exec python3 /work/e2e/xw.py /home/ubuntu/recv/x.bin /work/run/xw.txt 200')
+        xd('c1', start)
+        secs = ''
+        for _ in range(420):
+            time.sleep(0.5)
+            secs = (re.findall(r'secs=(\S+)', x('c1', 'cat /work/run/xw.txt 2>/dev/null')) or [''])[0]
+            if secs:
+                break
+        got = x('c1', 'sha256sum $HOME/recv/x.bin 2>/dev/null').split(' ')[0]
+    else:
+        # The phone's own clock: the first moment a part file is there, and the moment the finished one is.
+        p = subprocess.Popen(['adb', 'shell', 'cd %s; n=0; while [ $n -lt 4000 ]; do ls up.bin* >/dev/null 2>&1 && break; n=$((n+1)); sleep 0.05; done; '
+                              'date +%%s.%%N; n=0; while [ $n -lt 4000 ]; do [ -e up.bin ] && break; n=$((n+1)); sleep 0.05; done; date +%%s.%%N' % PHONE_DIR],
+                             stdout=subprocess.PIPE, text=True)
+        xd('c1', start)
+        try:
+            t = p.communicate(timeout=430)[0].split()
+        except subprocess.TimeoutExpired:
+            p.kill()
+            t = []
+        secs = '%.2f' % (float(t[1]) - float(t[0])) if len(t) == 2 else 'none'
+        got = sh('sha256sum %s/up.bin' % PHONE_DIR).split(' ')[0]
+    tr = transport(x('c1', CTL_LOGS))
+    x('c1', 'pkill -9 -x rustdesk; true')
+    time.sleep(3)
+    return secs, got == SHA32, tr
+
+
+def rounds(order):
+    """Both APKs in turn, installed over each other with the settings kept."""
+    global MYID
+    fresh = True
+    for n, build in enumerate(order):
+        sh('am force-stop ' + PKG)
+        log('--- round %d: %s, %s' % (n + 1, build, adb('install', '-r', os.path.join(APKS, build + '.apk'), timeout=300).strip().splitlines()[-1:]))
+        if fresh:
+            for grant in ('pm grant %s android.permission.POST_NOTIFICATIONS', 'appops set %s SYSTEM_ALERT_WINDOW allow', 'appops set %s PROJECT_MEDIA allow'):
+                sh(grant % PKG)
+            sh('monkey -p %s -c android.intent.category.LAUNCHER 1' % PKG)
+            time.sleep(20)
+            sh('am force-stop ' + PKG)
+            time.sleep(2)
+            configure()
+        up_ = start_service('%s-%d' % (build, n + 1))
+        time.sleep(20)
+        MYID = my_id()
+        check('round %d: %s serves' % (n + 1, build), up_ and bool(MYID))
+        if fresh:
+            u = uid()
+            adb('push', D + '/data/f32.bin', '/data/local/tmp/f32.bin', timeout=300)
+            sh('mv /data/local/tmp/f32.bin %s/f32.bin; chown %s:ext_data_rw %s/f32.bin; chmod 660 %s/f32.bin; restorecon %s/f32.bin'
+               % (PHONE_DIR, u, PHONE_DIR, PHONE_DIR, PHONE_DIR))
+            fresh = False
+        timed('head', 'down')  # not counted: the first transfer after a start
+        for r in range(3):
+            for v in ('head', 'r155'):
+                for direction in ('down', 'up'):
+                    secs, same, tr = timed(v, direction)
+                    log('XFER round=%d phone=%s linux=%s dir=%s secs=%s sha=%s transport=%s load=%.1f' % (
+                        n + 1, build, v, direction, secs, same, tr, os.getloadavg()[0]))
+                    if not same or tr != 'WebRTC':
+                        FAILS.append('transfer in round %d' % (n + 1))
+
+
 for h in ('h1', 'h5'):
     xd(h, 'exec python3 /work/e2e/anim.py /work/run/anim-%s.log 50 1' % h)
 SHA32 = hashlib.sha256(open(D + '/data/f32.bin', 'rb').read()).hexdigest()
@@ -379,7 +458,10 @@ adb('root')
 time.sleep(3)
 adb('wait-for-device')
 time.sleep(45)
-for b in (sys.argv[4:] or ['head', 'base']):
-    variant(b)
+if len(sys.argv) > 4 and sys.argv[4] == 'rounds':
+    rounds(sys.argv[5:])
+else:
+    for b in (sys.argv[4:] or ['head', 'base']):
+        variant(b)
 log('%d checks failed%s' % (len(FAILS), ': ' + '; '.join(FAILS) if FAILS else ''))
 sys.exit(1 if FAILS else 0)
