@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, pr]
+        variant: [pr]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -100,6 +100,8 @@ jobs:
         run: |
           # Runners must not register on the public server.
           printf '127.0.0.1 admin.rustdesk.com rs-ny.rustdesk.com rs-sg.rustdesk.com rs-cn.rustdesk.com rs-na.rustdesk.com\n::1 admin.rustdesk.com rs-ny.rustdesk.com\n' | sudo tee -a /etc/hosts >/dev/null
+          # sudo reads this file, and XDG_CONFIG_HOME in it is another user's directory.
+          sudo sed -i '/^XDG_/d' /etc/environment
           sudo useradd -m -u 2000 -s /bin/bash e2eu
           echo 'e2eu ALL=(ALL) NOPASSWD:SETENV: ALL' | sudo tee /etc/sudoers.d/e2eu >/dev/null
           sudo chmod 440 /etc/sudoers.d/e2eu

@@ -13,8 +13,10 @@ CFG="host=127.0.0.1,key=,api=http://127.0.0.1:18114,relay=127.0.0.1"
 mkdir -p $W; export DISPLAY=:9
 say() { echo "[$V] $*" | tee -a $W/summary.txt; }
 u() { sudo -u $N -H env DISPLAY=:9 XDG_RUNTIME_DIR=/run/user/$UID_ "$@"; }
-plain() { u sudo "$BIN" "$@"; }
-keep() { u sudo -E "$BIN" "$@"; }
+# In a terminal, as an administrator types it: the child that calls systemctl needs one on stdin.
+tty_run() { local c; printf -v c '%q ' "$@"; script -qefc "$c" /dev/null </dev/null | tr -d '\r'; return ${PIPESTATUS[0]}; }
+plain() { tty_run sudo -u $N -H env DISPLAY=:9 XDG_RUNTIME_DIR=/run/user/$UID_ sudo "$BIN" "$@"; }
+keep() { tty_run sudo -u $N -H env DISPLAY=:9 XDG_RUNTIME_DIR=/run/user/$UID_ sudo -E "$BIN" "$@"; }
 
 ipc_up() { python3 -c '
 import socket,sys
@@ -65,6 +67,7 @@ use() {
 }
 
 say "version $($BIN --version 2>/dev/null | tail -1), built $($BIN --build-date 2>/dev/null | tail -1), library $(sha256sum /usr/share/rustdesk/lib/librustdesk.so | cut -c1-12), $(systemctl --version | head -1), PID 1 $(cat /proc/1/comm)"
+say "the user's environment under sudo -E: HOME and XDG: $(u sudo -E env | grep -E '^(HOME|XDG_)' | sort | tr '\n' ' ')"
 say "ExecStop: $(grep ^ExecStop= /usr/lib/systemd/system/rustdesk.service)"
 
 set_id() {
@@ -72,20 +75,20 @@ set_id() {
   for m in keep plain; do
     say "== --set-id, the service runs, $([ $m = keep ] && echo 'sudo -E' || echo 'plain sudo') =="
     seed; mark; id=e2enew$m; o=$($m --set-id $id 2>&1 | out1); sleep 3
-    say "--set-id: output=[$o] | RustDesk holds it: $(eq "$(srv_id)" $id) | in the user's file: $(eq "$(file_id)" $id) | files: $(files) | $(left) | load errors: $(errs)"
+    say "--set-id: output=[$o] | RustDesk holds it: $(eq "$(srv_id)" $id) | files: $(files) | $(left) | load errors: $(errs)"
     use $id svc_on svc_off
   done
   say "== --set-id, no service, the user's RustDesk runs, sudo -E =="
   seed; svc_off; app_on; mark; id=e2enewapp; o=$(keep --set-id $id 2>&1 | out1); sleep 3
-  say "--set-id: output=[$o] | RustDesk holds it: $(eq "$(srv_id)" $id) | in the user's file: $(eq "$(file_id)" $id) | files: $(files) | $(left) | load errors: $(errs)"
+  say "--set-id: output=[$o] | RustDesk holds it: $(eq "$(srv_id)" $id) | files: $(files) | $(left) | load errors: $(errs)"
   use $id app_on app_off
   say "== --set-id, nothing running, a profile of the user, sudo -E =="
   seed; svc_off; id=e2enewidle; o=$(keep --set-id $id 2>&1 | out1)
-  say "--set-id: output=[$o] | in the user's file: $(eq "$(file_id)" $id) | files: $(files) | $(left)"
+  say "--set-id: output=[$o] | files: $(files) | $(left)"
   mark; app_on; say "    RustDesk started: holds$(holds) | the new ID: $(eq "$(srv_id)" $id) | load errors: $(errs)"; use "" app_on app_off
   say "== --set-id, never started, nothing running, sudo -E =="
   reset; id=e2enewnever; o=$(keep --set-id $id 2>&1 | out1)
-  say "--set-id: output=[$o] | in the user's file: $(eq "$(file_id)" $id) | files: $(files) | $(left)"
+  say "--set-id: output=[$o] | files: $(files) | $(left)"
   mark; app_on; say "    RustDesk started: the new ID: $(eq "$(srv_id)" $id) | load errors: $(errs)"; use "" app_on app_off
 }
 
@@ -123,7 +126,7 @@ uninstall_service() {
   for m in keep plain; do
     say "== --uninstall-service, the service runs, $([ $m = keep ] && echo 'sudo -E' || echo 'plain sudo') =="
     seed; mark
-    u sudo $([ $m = keep ] && echo -E) "$BIN" --uninstall-service >$W/un.out 2>&1; o=$?
+    $m --uninstall-service >$W/un.out 2>&1; o=$?
     sleep 4
     say "--uninstall-service: exit $o | $(unit) | stop-service in the user's file: [$(opt stop-service)] | RustDesk processes left: $(pgrep -x rustdesk | wc -l) | files: $(files) | $(left)"
     app_off; mark; app_on
@@ -139,18 +142,22 @@ uninstall_service() {
   say "runs that ended by a signal or an error: $s of 10 | runs that left something of root's: $n of 10"
 }
 
-# --option of a websocket or proxy setting starts a network test in the background, which stores
-# its result itself, maybe while the command exits.
+# --option allow-websocket starts a network test in the background, which stores its result itself,
+# maybe while the command exits. The result differs from the stored one only the first time.
 nat_store() {
-  local i n=0 v
-  say "== 60 x --option allow-websocket Y / N, nothing running, sudo -E =="
-  seed; svc_off
-  for i in $(seq 1 60); do
-    v=$([ $((i % 2)) = 1 ] && echo Y || echo N)
-    keep --option allow-websocket $v >/dev/null 2>&1; [ -n "$(rooted)" ] && { n=$((n + 1)); [ $n -le 3 ] && say "    run $i ($v): $(left)"; }
-    chown -R $N:$N $C $H/.local
+  local i n how
+  for how in idle app; do
+    say "== 20 x the first --option allow-websocket Y, $([ $how = idle ] && echo 'nothing running' || echo "the user's RustDesk runs"), sudo -E =="
+    seed; svc_off; rm -rf $W/prof; cp -a $U $W/prof; n=0
+    for i in $(seq 1 20); do
+      app_off; rm -rf $U; cp -a $W/prof $U
+      [ $how = app ] && app_on
+      keep --option allow-websocket Y >/dev/null 2>&1; sleep 1
+      [ -n "$(rooted)" ] && { n=$((n + 1)); [ $n -le 2 ] && say "    run $i: $(left)"; }
+      chown -R $N:$N $C $H/.local
+    done
+    say "runs that left something of root's: $n of 20"
   done
-  say "runs that left something of root's: $n of 60 | allow-websocket=[$(opt allow-websocket)]"
 }
 
 for s in ${ONLY:-set_id install_service uninstall_service nat_store}; do echo "=========== $(date +%T) $s"; ($s); done

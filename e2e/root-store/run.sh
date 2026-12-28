@@ -1142,7 +1142,7 @@ set_id() {
   id=e2enewsvc
   out=$(cli --set-id $id 2>&1 | clean)
   sleep 5
-  say "[$V] --set-id: output=[$out] | RustDesk holds it: $(yn "$(held_id)" $id) | in the user's file: $(yn "$(file_id)" $id) | $(owners) | $(leftovers) | load errors: $(load_errors), sync errors: $(sync_errors)"
+  say "[$V] --set-id: output=[$out] | RustDesk holds it: $(yn "$(held_id)" $id) | $(owners) | $(leftovers) | load errors: $(load_errors), sync errors: $(sync_errors)"
   use_more $id again_svc
   say "[$V] == --set-id, no service, the app is open =="
   own_profile
@@ -1153,13 +1153,13 @@ set_id() {
   id=e2enewapp
   out=$(cli --set-id $id 2>&1 | clean)
   sleep 3
-  say "[$V] --set-id: output=[$out] | RustDesk holds it: $(yn "$(held_id)" $id) | in the user's file: $(yn "$(file_id)" $id) | $(owners) | $(leftovers) | load errors: $(load_errors)"
+  say "[$V] --set-id: output=[$out] | RustDesk holds it: $(yn "$(held_id)" $id) | $(owners) | $(leftovers) | load errors: $(load_errors)"
   use_more $id again_app
   say "[$V] == --set-id, nothing running, a profile RustDesk wrote itself =="
   own_profile
   id=e2enewidle
   out=$(cli --set-id $id 2>&1 | clean)
-  say "[$V] --set-id: output=[$out] | in the user's file: $(yn "$(file_id)" $id) | $(owners) | $(leftovers)"
+  say "[$V] --set-id: output=[$out] | $(owners) | $(leftovers)"
   mark
   start_app
   wait_ipc
@@ -1170,7 +1170,7 @@ set_id() {
   reset_all
   id=e2enewnever
   out=$(cli --set-id $id 2>&1 | clean)
-  say "[$V] --set-id: output=[$out] | in the user's file: $(yn "$(file_id)" $id) | $(owners) | $(leftovers)"
+  say "[$V] --set-id: output=[$out] | $(owners) | $(leftovers)"
   mark
   start_app
   wait_ipc
@@ -1219,24 +1219,29 @@ install_cmd() {
   kill "$RDZ"
 }
 
-# An option that starts a network test in the background, which stores its result itself, maybe
-# while the command exits.
+# --option allow-websocket starts a network test in the background, which stores its result itself,
+# maybe while the command exits. The result differs from the stored one only the first time.
 nat_store() {
-  local i n=0 v
-  step "[$V] --option allow-websocket, sixty times"
-  say "[$V] == 60 x --option allow-websocket Y / N, nothing running =="
+  local i n how
+  step "[$V] the first --option allow-websocket Y"
   start_rdz
   own_profile
-  for i in $(seq 1 60); do
-    v=$([ $((i % 2)) = 1 ] && echo Y || echo N)
-    cli --option allow-websocket $v >/dev/null 2>&1
-    if [ -n "$(sudo find "$USER_PREFS" "$USER_LOGS" -user 0 ! -name '*.log' 2>/dev/null)" ]; then
-      n=$((n + 1))
-      [ $n -le 3 ] && say "[$V]   run $i ($v): $(leftovers)"
-    fi
-    sudo chown -R "$UID_" "$USER_PREFS" "$USER_LOGS"
+  rm -rf "$WORK/prof"; cp -Rp "$USER_PREFS" "$WORK/prof"
+  for how in "nothing running" "the app is open"; do
+    say "[$V] == 20 x the first --option allow-websocket Y, $how =="
+    n=0
+    for i in $(seq 1 20); do
+      quit_app; sudo rm -rf "$USER_PREFS"; cp -Rp "$WORK/prof" "$USER_PREFS"
+      [ "$how" = "the app is open" ] && { start_app; wait_ipc >/dev/null; sleep 5; }
+      cli --option allow-websocket Y >/dev/null 2>&1; sleep 1
+      if [ -n "$(sudo find "$USER_PREFS" "$USER_LOGS" -user 0 ! -name '*.log' 2>/dev/null)" ]; then
+        n=$((n + 1))
+        [ $n -le 2 ] && say "[$V]   run $i: $(leftovers)"
+      fi
+      sudo chown -R "$UID_" "$USER_PREFS" "$USER_LOGS"
+    done
+    say "[$V] runs that left something of root's: $n of 20"
   done
-  say "[$V] runs that left something of root's: $n of 60"
   kill "$RDZ"
 }
 
