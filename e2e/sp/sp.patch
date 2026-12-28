@@ -296,3 +296,40 @@ index bc588e7c..2f687583 100644
  
              if !continue_loop {
                  break;
+diff --git a/util/Cargo.toml b/util/Cargo.toml
+index fe09dab5..165998bc 100644
+--- a/util/Cargo.toml
++++ b/util/Cargo.toml
+@@ -39,6 +39,7 @@ rand = "0.8"
+ bytes = "1"
+ thiserror = "1"
+ portable-atomic = "1.6"
++socket2 = "0.5.10"
+ 
+ [target.'cfg(not(windows))'.dependencies]
+ nix = "0.26.2"
+diff --git a/util/src/vnet/net.rs b/util/src/vnet/net.rs
+index 7378e711..b7413630 100644
+--- a/util/src/vnet/net.rs
++++ b/util/src/vnet/net.rs
+@@ -520,7 +520,19 @@ impl Net {
+                 let net = vnet.lock().await;
+                 net.bind(addr).await
+             }
+-            Net::Ifs(_) => Ok(Arc::new(UdpSocket::bind(addr).await?)),
++            Net::Ifs(_) => {
++                let socket = UdpSocket::bind(addr).await?;
++                // EXPERIMENT ONLY
++                let r = socket2::SockRef::from(&socket);
++                let before = r.recv_buffer_size().unwrap_or(0);
++                if let Some(n) = std::env::var("RD_SP_RCVBUF").ok().and_then(|v| v.parse::<usize>().ok()) {
++                    let res = r.set_recv_buffer_size(n);
++                    log::warn!("SPBUF default={} asked={} ok={} got={}", before, n, res.is_ok(), r.recv_buffer_size().unwrap_or(0));
++                } else {
++                    log::warn!("SPBUF default={}", before);
++                }
++                Ok(Arc::new(socket))
++            }
+         }
+     }
+ 

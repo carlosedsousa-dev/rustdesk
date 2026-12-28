@@ -89,3 +89,86 @@ jobs:
           name: lib-sp
           path: out
           retention-days: 2
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ env.RD_REF }}
+          submodules: recursive
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          repository: rustdesk-org/webrtc
+          ref: ${{ env.FORK_REF }}
+          path: fork
+
+      - name: Restore bridge files from the nightly
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+          run-id: ${{ env.NIGHTLY_RUN }}
+          github-token: ${{ github.token }}
+
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: "15.0.6"
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Use the patched fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C fork apply --ignore-whitespace "$PWD/harness/e2e/sp/sp.patch"; git -C fork diff --stat
+          mv fork ../fork; rm -rf harness
+          G='git = "https://github.com/rustdesk-org/webrtc", rev = "'$FORK_REF'"'
+          sed -i -E "s#^webrtc = \{ $G \}#webrtc = { path = \"../fork/webrtc\" }#; s#^webrtc-util = \{ $G \}#webrtc-util = { path = \"../fork/util\" }#; s#^webrtc-sctp = \{ $G \}#webrtc-sctp = { path = \"../fork/sctp\" }#" Cargo.toml
+          grep -n "^webrtc" Cargo.toml; test "$(grep -c "^webrtc.*path" Cargo.toml)" = 3
+          cargo +1.75 metadata --format-version 1 > /dev/null
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+          doNotCache: true
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=0
+          cargo +1.75 build --locked --lib --release --features hwcodec,vram,flutter 2>&1 | grep -v "^\s*Compiling\|Downloaded\|Downloading" | tail -40
+          mkdir out; cp target/release/librustdesk.dll out/; sha256sum out/* | cut -c1-16
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dll-sp
+          path: out
+          retention-days: 2
