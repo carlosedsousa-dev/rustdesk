@@ -1,0 +1,114 @@
+# Throwaway: WebRTC sessions between an Android emulator and Linux peers in containers on the same runner, with builds of
+# master with two revisions moved. The rendezvous server's address and key arrive encrypted and the results leave
+# encrypted (see e2e/pin/secret.sh). Nothing is published; both APKs are signed with a key made here.
+name: pin android e2e
+
+on:
+  push:
+    branches: [e2e/pin-runner]
+    paths: [e2e/pin/RUN-ANDROID]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  OLD_DEB: https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb
+  OLD_DEB_SHA256: 351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f
+  NIGHTLY_RUN: "52193374264"
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Key for the secret
+        run: bash e2e/pin/secret.sh keygen "$RUNNER_TEMP/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-android
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Wait for the libraries
+        run: |
+          B=$(head -1 e2e/pin/RUN-ANDROID)
+          for _ in $(seq 600); do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$B/jobs" --jq '[.jobs[] | select(.name == "android" or .name == "linux (head)") | select(.conclusion == "success")] | length' 2>/dev/null || echo 0)
+            [ "$n" = 2 ] && break
+            sleep 10
+          done
+          echo "build run $B: $n of 2 jobs done"
+          test "$n" = 2
+
+      - name: Builds
+        run: |
+          set -euo pipefail
+          B=$(head -1 e2e/pin/RUN-ANDROID); W="$RUNNER_TEMP/w"; mkdir -p "$W/app-r155" "$W/app-head" "$W/apk"
+          curl -fsSL -o "$W/old.deb" "$OLD_DEB"
+          echo "$OLD_DEB_SHA256  $W/old.deb" | sha256sum -c -
+          dpkg-deb -x "$W/old.deb" "$W/app-r155"
+          gh run download "$NIGHTLY_RUN" -R "$GITHUB_REPOSITORY" -n rustdesk-1.5.5-x86_64.deb -D "$W/ci"
+          gh run download "$NIGHTLY_RUN" -R "$GITHUB_REPOSITORY" -n rustdesk-1.5.5-x86_64.apk -D "$W/ci"
+          gh run download "$B" -R "$GITHUB_REPOSITORY" -n lib-head -D "$W/lib"
+          gh run download "$B" -R "$GITHUB_REPOSITORY" -n lib-android-x86_64-head -D "$W/alib"
+          dpkg-deb -x "$(find "$W/ci" -name '*.deb' | head -1)" "$W/app-head"
+          cp -f "$W/lib/librustdesk-head.so" "$W/app-head/usr/share/rustdesk/lib/librustdesk.so"
+          sha256sum "$W"/app-*/usr/share/rustdesk/lib/librustdesk.so "$W/alib/librustdesk.so" | cut -c1-16
+          # The nightly's APK as it is (base) and with the library exchanged (head).
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          keytool -genkeypair -keystore "$W/ks" -storepass android -keypass android -alias a -keyalg RSA -keysize 2048 -validity 30 -dname CN=e2e 2>/dev/null
+          apk=$(find "$W/ci" -name '*.apk' | head -1)
+          for v in base head; do
+            cp "$apk" "$W/$v.zip"; zip -q -d "$W/$v.zip" 'META-INF/KEY.*' 'META-INF/MANIFEST.MF'
+            if [ $v = head ]; then mkdir -p "$W/x/lib/x86_64"; cp "$W/alib/librustdesk.so" "$W/x/lib/x86_64/"; (cd "$W/x" && zip -q "$W/$v.zip" lib/x86_64/librustdesk.so); fi
+            "$BT/zipalign" -p -f 4 "$W/$v.zip" "$W/apk/$v.apk"
+            "$BT/apksigner" sign --ks "$W/ks" --ks-pass pass:android "$W/apk/$v.apk"
+            "$BT/apksigner" verify "$W/apk/$v.apk"
+            unzip -p "$W/apk/$v.apk" lib/x86_64/librustdesk.so | sha256sum | cut -c1-16
+          done
+
+      - name: Wait for the secret
+        run: |
+          bash e2e/pin/secret.sh wait "$RUNNER_TEMP/s" android
+          while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done < "$RUNNER_TEMP/s/secret.txt"
+
+      - name: Linux peers
+        run: bash e2e/pin/h/android-peers.sh "$RUNNER_TEMP/s/secret.txt" "$RUNNER_TEMP/w"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          echo "image $ImageOS $ImageVersion; kernel $(uname -r)"
+
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          disk-size: 6000M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: python3 e2e/pin/android.py "$RUNNER_TEMP/s/secret.txt" "$RUNNER_TEMP/w/apk" "$RUNNER_TEMP/out" $(sed -n 2p e2e/pin/RUN-ANDROID)
+
+      - name: Seal
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out-raw"; cp -r "$RUNNER_TEMP/out/." "$RUNNER_TEMP/out-raw/" 2>/dev/null || true
+          bash e2e/pin/secret.sh seal "$RUNNER_TEMP/out-raw" "$RUNNER_TEMP/sealed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-android
+          path: ${{ runner.temp }}/sealed
+          retention-days: 2
