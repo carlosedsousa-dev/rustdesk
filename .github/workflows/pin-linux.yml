@@ -1,0 +1,73 @@
+# Throwaway: transfers of one master commit unchanged and with two revisions moved. Both peers run in containers on this
+# runner; only the rendezvous server is elsewhere. Its address and key arrive encrypted and the results leave encrypted.
+name: pin linux transfers
+
+on:
+  push:
+    branches: [e2e/pin-runner]
+    paths: [e2e/pin/RUN-LINUX]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  NIGHTLY_RUN: "52193374264"
+
+jobs:
+  linux:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [lx1, lx2]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Key for the secret
+        run: bash e2e/pin/secret.sh keygen "$RUNNER_TEMP/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-${{ matrix.name }}
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Builds
+        run: |
+          set -euo pipefail
+          uname -r; nproc; lscpu | grep 'Model name'
+          B=$(head -1 e2e/pin/RUN-LINUX); W="$RUNNER_TEMP/w"; mkdir -p "$W"
+          gh run download "$NIGHTLY_RUN" -R "$GITHUB_REPOSITORY" -n rustdesk-1.5.5-x86_64.deb -D "$W/ci"
+          for v in base head; do
+            gh run download "$B" -R "$GITHUB_REPOSITORY" -n lib-$v -D "$W/l$v"
+            mkdir -p "$W/app-$v"; dpkg-deb -x "$(find "$W/ci" -name '*.deb' | head -1)" "$W/app-$v"
+            cp -f "$W/l$v/librustdesk-$v.so" "$W/app-$v/usr/share/rustdesk/lib/librustdesk.so"
+          done
+          sha256sum "$W"/app-*/usr/share/rustdesk/lib/librustdesk.so | cut -c1-16
+
+      - name: Wait for the secret
+        run: |
+          bash e2e/pin/secret.sh wait "$RUNNER_TEMP/s" "${{ matrix.name }}"
+          while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done < "$RUNNER_TEMP/s/secret.txt"
+
+      - name: Transfers
+        run: bash e2e/pin/h/jobe.sh "$RUNNER_TEMP/s/secret.txt" "$RUNNER_TEMP/w" "$RUNNER_TEMP/out"
+
+      - name: Seal
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          bash e2e/pin/secret.sh seal "$RUNNER_TEMP/out" "$RUNNER_TEMP/sealed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-${{ matrix.name }}
+          path: ${{ runner.temp }}/sealed
+          retention-days: 2
