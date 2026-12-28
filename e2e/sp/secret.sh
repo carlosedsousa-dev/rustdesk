@@ -3,7 +3,7 @@
 # server's address and key reach the runners encrypted, and results leave them encrypted.
 #   secret.sh keygen <dir>          make <dir>/priv.pem and <dir>/pub.pem
 #   secret.sh wait <dir> <name>     wait for secret-<run>-<name>.b64 on the branch, decrypt to <dir>/secret.txt
-#   secret.sh seal <in-dir> <out>   tar <in-dir>, encrypt it to e2e/pin/me.pub.pem
+#   secret.sh seal <in-dir> <out>   tar <in-dir>, encrypt it to e2e/sp/me.pub.pem
 set -euo pipefail
 OPENSSL=openssl
 [ -x /opt/homebrew/opt/openssl@3/bin/openssl ] && OPENSSL=/opt/homebrew/opt/openssl@3/bin/openssl
@@ -18,7 +18,7 @@ keygen)
   ;;
 wait)
   d=$2
-  path="e2e/pin/secret-${GITHUB_RUN_ID}-$3.b64"
+  path="e2e/sp/secret-${GITHUB_RUN_ID}-$3.b64"
   for _ in $(seq 1080); do
     if gh api "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_REF_NAME" --jq .content \
         > "$d/content.b64" 2>/dev/null && test -s "$d/content.b64"; then

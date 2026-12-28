@@ -1,0 +1,298 @@
+diff --git a/dtls/src/conn/mod.rs b/dtls/src/conn/mod.rs
+index 3a5dbcf3..7b2a5b8b 100644
+--- a/dtls/src/conn/mod.rs
++++ b/dtls/src/conn/mod.rs
+@@ -10,7 +10,7 @@ use std::sync::Arc;
+ use async_trait::async_trait;
+ use log::*;
+ use portable_atomic::{AtomicBool, AtomicU16};
+-use tokio::sync::{mpsc, oneshot, Mutex};
++use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+ use tokio::time::{Duration, Instant};
+ use util::replay_detector::*;
+ use util::Conn;
+@@ -102,6 +102,9 @@ pub struct DTLSConn {
+     connection_closed_by_user: bool,
+     // closeLock              sync.Mutex
+     closed: AtomicBool, //  *closer.Closer
++    // Application data writes hold this shared while they encrypt and send, and close() takes
++    // it exclusively before close_notify, so no record follows the alert onto the wire.
++    app_data_writes: RwLock<()>,
+     //handshakeLoopsFinished sync.WaitGroup
+ 
+     //readDeadline  :deadline.Deadline,
+@@ -329,6 +332,7 @@ impl DTLSConn {
+             handshake_completed_successfully,
+             connection_closed_by_user: false,
+             closed: AtomicBool::new(false),
++            app_data_writes: RwLock::new(()),
+ 
+             current_flight: flight,
+             flights: None,
+@@ -491,7 +495,7 @@ impl DTLSConn {
+             return Err(Error::ErrHandshakeInProgress);
+         }
+ 
+-        let pkts = vec![Packet {
++        let pkt = Packet {
+             record: RecordLayer::new(
+                 PROTOCOL_VERSION1_2,
+                 self.get_local_epoch(),
+@@ -499,25 +503,71 @@ impl DTLSConn {
+             ),
+             should_encrypt: true,
+             reset_local_sequence_number: false,
+-        }];
++        };
+ 
+         if let Some(d) = duration {
+             let timer = tokio::time::sleep(d);
+             tokio::pin!(timer);
+ 
+             tokio::select! {
+-                result = self.write_packets(pkts) => {
++                result = self.write_app_or_queued(pkt) => {
+                     result?;
+                 }
+                 _ = timer.as_mut() => return Err(Error::ErrDeadlineExceeded),
+             }
+         } else {
+-            self.write_packets(pkts).await?;
++            self.write_app_or_queued(pkt).await?;
+         }
+ 
+         Ok(p.len())
+     }
+ 
++    // EXPERIMENT ONLY: RD_SP bit 1 selects the direct send of #983.
++    async fn write_app_or_queued(&self, mut pkt: Packet) -> Result<()> {
++        static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if *DIRECT.get_or_init(|| {
++            std::env::var("RD_SP").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) & 2 != 0
++        }) {
++            self.write_application_data(&mut pkt).await
++        } else {
++            self.write_packets(vec![pkt]).await
++        }
++    }
++
++    /// Encrypts one application data record and hands it to the next
++    /// connection in the caller's task. Handshake flights and alerts go
++    /// through the writer task, which a per-record round trip to would cost
++    /// two task wake-ups for every packet.
++    ///
++    /// With concurrent writers, records may leave in a different order from
++    /// their sequence numbers. Each writer has at most one record in flight,
++    /// so the reordering is at most the number of concurrent writers. The
++    /// peer's replay window accepts that while it stays within the window:
++    /// at least 32 records, 64 by default (RFC 6347 section 4.1.2.6).
++    async fn write_application_data(&self, pkt: &mut Packet) -> Result<()> {
++        {
++            let _in_flight = self.app_data_writes.read().await;
++            // close() may have begun after write() checked; data after
++            // close_notify is ignored by the peer (RFC 5246 section 7.2.1).
++            if self.is_connection_closed() {
++                return Err(Error::ErrConnClosed);
++            }
++            let raw = DTLSConn::process_packet(
++                &self.state.local_sequence_number,
++                &self.state.cipher_suite,
++                pkt,
++            )
++            .await?;
++            self.conn.send(&raw).await?;
++        }
++        // Encrypting and sending rarely has to wait, so without this a caller
++        // writing in a loop never yields. On a current-thread runtime the
++        // peer's reader then can't drain its socket while a burst is sent,
++        // and the burst overflows the socket's receive buffer.
++        tokio::task::yield_now().await;
++        Ok(())
++    }
++
+     // Close closes the connection.
+     pub async fn close(&self) -> Result<()> {
+         if self
+@@ -525,6 +575,10 @@ impl DTLSConn {
+             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+             .is_ok()
+         {
++            // Let application data records already being sent go out before
++            // close_notify. Writes that start later see `closed` and fail.
++            drop(self.app_data_writes.write().await);
++
+             // Discard error from notify() to return non-error on the first user call of Close()
+             // even if the underlying connection is already closed.
+             self.notify(AlertLevel::Warning, AlertDescription::CloseNotify)
+diff --git a/sctp/src/association/association_internal.rs b/sctp/src/association/association_internal.rs
+index 67827fa0..ccb1cac9 100644
+--- a/sctp/src/association/association_internal.rs
++++ b/sctp/src/association/association_internal.rs
+@@ -44,8 +44,8 @@ pub struct AssociationInternal {
+     pub(crate) my_max_num_outbound_streams: u16,
+     my_cookie: Option<ParamStateCookie>,
+     payload_queue: PayloadQueue,
+-    inflight_queue: PayloadQueue,
+-    pending_queue: Arc<PendingQueue>,
++    pub(crate) inflight_queue: PayloadQueue,
++    pub(crate) pending_queue: Arc<PendingQueue>,
+     control_queue: ControlQueue,
+     pub(crate) mtu: u32,
+     max_payload_size: u32, // max DATA chunk payload size
+@@ -1187,6 +1187,7 @@ impl AssociationInternal {
+         &mut self,
+         d: &ChunkSelectiveAck,
+     ) -> Result<(HashMap<u16, i64>, u32)> {
++        super::SP_DUP.fetch_add(d.duplicate_tsn.len() as u64, std::sync::atomic::Ordering::Relaxed);
+         if self.no_congestion_control && !d.duplicate_tsn.is_empty() {
+             self.note_spurious_retransmission();
+         }
+diff --git a/sctp/src/association/mod.rs b/sctp/src/association/mod.rs
+index bc588e7c..2f687583 100644
+--- a/sctp/src/association/mod.rs
++++ b/sctp/src/association/mod.rs
+@@ -96,6 +96,21 @@ pub(crate) const ACCEPT_CH_SIZE: usize = 16;
+ // Process-wide rather than a `Config` field: `Config` is built inside the webrtc crate, out of
+ // any caller's reach. Each association copies the value as it is created, so a later change
+ // leaves established associations as they are.
++// EXPERIMENT ONLY: RD_SP bit 0 = batch marshalling of #941, bit 1 = direct DTLS send of #983 (in the dtls crate);
++// RD_SP_SUB = packets per blocking task with bit 0 (0 = the whole batch).
++fn sp_env(n: &str) -> u32 {
++    std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++}
++fn sp_mode() -> u32 {
++    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *V.get_or_init(|| sp_env("RD_SP"))
++}
++fn sp_sub() -> usize {
++    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *V.get_or_init(|| sp_env("RD_SP_SUB")) as usize
++}
++pub(crate) static SP_DUP: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
++
+ static NO_CONGESTION_CONTROL: AtomicBool = AtomicBool::new(false);
+ 
+ /// Send without a congestion window: new data is bounded by the peer's rwnd and the local
+@@ -511,6 +526,8 @@ impl Association {
+         log::debug!("[{}] write_loop entered", name);
+         let done = Arc::new(AtomicBool::new(false));
+         let name = Arc::new(name);
++        let mut st_at = std::time::Instant::now();
++        let (mut st_busy, mut st_pkts, mut st_loops, mut st_max, mut st_big) = (0u64, 0usize, 0u64, 0usize, 0u64);
+ 
+         'outer: while !done.load(Ordering::Relaxed) {
+             //log::debug!("[{}] gather_outbound begin", name);
+@@ -524,6 +541,10 @@ impl Association {
+             let bytes_sent = Arc::clone(&bytes_sent);
+             let name2 = Arc::clone(&name);
+             let done2 = Arc::clone(&done);
++
++            let t_send = std::time::Instant::now();
++            let n_batch = packets.len();
++            if sp_mode() & 1 == 0 {
+             let mut buffer = None;
+             for raw in packets {
+                 let mut buf = buffer
+@@ -568,6 +589,102 @@ impl Association {
+                 }
+                 //log::debug!("[{}] sending {} bytes done", name, raw.len());
+             }
++            } else {
++            // We do the marshalling work in a blocking task here for a reason:
++            // If we don't tokio tends to run the write_loop and read_loop of one connection on the same OS thread
++            // This means that even though we release the lock above, the read_loop isn't able to take it, simply because it is not being scheduled by tokio
++            // Doing it this way, tokio schedules this work on a dedicated blocking thread, this future is suspended, and the read_loop can make progress
++            //
++            // One blocking task marshals the whole gathered batch, in order, rather than one task per
++            // packet: the write loop still suspends into the blocking pool once per wakeup, which is
++            // what lets the read loop run, while a batch of n packets costs one pool round trip
++            // instead of n. The packets are sent in the order they were gathered.
++            let sub = if sp_sub() == 0 { packets.len().max(1) } else { sp_sub() };
++            let mut rest = packets.into_iter();
++            loop {
++                let packets: Vec<_> = rest.by_ref().take(sub).collect();
++                if packets.is_empty() {
++                    break;
++                }
++                let marshalled = tokio::task::spawn_blocking(move || {
++                    // `marshal_to` pads and checksums relative to an empty writer, so each packet
++                    // is marshalled into an empty buffer: `split` hands a packet off and keeps the
++                    // rest of the allocation for the next one, and a failed packet's partial bytes
++                    // are cleared.
++                    let mut buf = BytesMut::with_capacity(16 * 1024);
++                    packets
++                        .iter()
++                        .map(|raw| match raw.marshal_to(&mut buf) {
++                            Ok(_) => Ok(buf.split().freeze()),
++                            Err(err) => {
++                                buf.clear();
++                                Err(err)
++                            }
++                        })
++                        .collect::<Vec<_>>()
++                })
++                .await;
++                match marshalled {
++                    Ok(marshalled) => {
++                        for packet in marshalled {
++                            match packet {
++                                Ok(raw) => {
++                                    if let Err(err) = net_conn.send(raw.as_ref()).await {
++                                        log::warn!(
++                                            "[{name2}] failed to write packets on net_conn: {err}"
++                                        );
++                                        done2.store(true, Ordering::Relaxed)
++                                    } else {
++                                        bytes_sent.fetch_add(raw.len(), Ordering::SeqCst);
++                                    }
++                                }
++                                Err(err) => {
++                                    log::warn!("[{name2}] failed to serialize a packet: {err:?}");
++                                }
++                            }
++                            //log::debug!("[{}] sending {} bytes done", name, raw.len());
++                        }
++                    }
++                    Err(err) => {
++                        if err.is_cancelled() {
++                            log::debug!(
++                                "[{}] task cancelled while serializing a packet: {:?}",
++                                name,
++                                err
++                            );
++                            break 'outer;
++                        } else {
++                            log::error!("[{}] panic while serializing a packet: {:?}", name, err);
++                        }
++                    }
++                }
++            }
++            }
++            {
++                // EXPERIMENT ONLY
++                st_busy += t_send.elapsed().as_micros() as u64;
++                st_pkts += n_batch;
++                st_loops += 1;
++                st_max = st_max.max(n_batch);
++                if n_batch >= 64 {
++                    st_big += 1;
++                }
++                if st_at.elapsed().as_millis() >= 1000 {
++                    let ms = st_at.elapsed().as_millis() as u64;
++                    let ai = association_internal.lock().await;
++                    if st_pkts > 200 {
++                        log::warn!(
++                            "SPSTAT mode={} ms={} pkts={} loops={} max={} big={} busy_ms={} fr={} t3={} dup={} srtt={} rto={} inflight={} pend={} reo={}",
++                            sp_mode(), ms, st_pkts, st_loops, st_max, st_big, st_busy / 1000,
++                            ai.stats.get_num_fast_retrans(), ai.stats.get_num_t3timeouts(),
++                            SP_DUP.load(Ordering::Relaxed), ai.rto_mgr.srtt, ai.rto_mgr.get_rto(),
++                            ai.inflight_queue.get_num_bytes(), ai.pending_queue.len(), ai.reo_wnd_mult,
++                        );
++                    }
++                    st_at = std::time::Instant::now();
++                    st_busy = 0; st_pkts = 0; st_loops = 0; st_max = 0; st_big = 0;
++                }
++            }
+ 
+             if !continue_loop {
+                 break;
