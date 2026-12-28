@@ -198,10 +198,11 @@ def app(v):
 
 
 def phone_logs():
-    return sh("find /data/media/0 /data/user/0/%s -name '*.log' -path '*ogs*' -exec cat {} + 2>/dev/null; "
+    return sh("find /data/media/0 /data/user/0/%s \\( -name '*.log' -o -name 'rustdesk-*.txt' \\) -exec cat {} + 2>/dev/null; "
               "logcat -d -v raw 2>/dev/null | grep -a -E 'establish|video frame|chunkInit'" % PKG)
 
 
+HOST_LOGS = 'cat $HOME/logs/server.log $HOME/.local/share/logs/RustDesk/server/*.log 2>/dev/null'
 CTL_LOGS = 'cat $HOME/.local/share/logs/RustDesk/flutter_ffi/*.log 2>/dev/null'
 
 
@@ -241,20 +242,23 @@ def session_to_phone(v, build):
     time.sleep(6)
 
 
-PHONE_DIR = '/data/user/0/%s/files' % PKG
+# The folder the phone shares by default, as the app names it and as root sees it.
+SHARED = '/storage/emulated/0/Android/data/%s/files' % PKG
+PHONE_DIR = '/data/media/0/Android/data/%s/files' % PKG
 
 
 def transfer_with_phone(v, build, direction):
     """32 MiB between the phone (host) and a Linux controller. down = phone -> Linux."""
     u = uid()
-    src, dst = PHONE_DIR + '/f32.bin', '/home/ubuntu/recv/x.bin'
+    src, dst = SHARED + '/f32.bin', '/home/ubuntu/recv/x.bin'
     if direction == 'down':
         adb('push', D + '/data/f32.bin', '/data/local/tmp/f32.bin', timeout=300)
-        sh('mkdir -p %s; mv /data/local/tmp/f32.bin %s; chown -R %s:%s %s; restorecon -R %s' % (PHONE_DIR, src, u, u, PHONE_DIR, PHONE_DIR))
+        sh('cp /data/local/tmp/f32.bin %s/f32.bin; rm /data/local/tmp/f32.bin; chown %s:ext_data_rw %s/f32.bin; chmod 660 %s/f32.bin; restorecon %s/f32.bin'
+           % (PHONE_DIR, u, PHONE_DIR, PHONE_DIR, PHONE_DIR))
         jobs, job = 'write_jobs', {'id': 1, 'remote': src, 'to': dst, 'is_remote': True}
     else:
-        src, dst = '/work/data/f32.bin', PHONE_DIR + '/up.bin'
-        sh('mkdir -p %s; rm -f %s*; chown %s:%s %s' % (PHONE_DIR, dst, u, u, PHONE_DIR))
+        src, dst = '/work/data/f32.bin', SHARED + '/up.bin'
+        sh('rm -f %s/up.bin*' % PHONE_DIR)
         jobs, job = 'read_jobs', {'id': 1, 'remote': dst, 'to': src, 'is_remote': False}
     job.update(show_hidden=False, file_num=0, auto_start=True)
     toml = "[info]\nusername = 'u'\nhostname = 'phone'\nplatform = 'Android'\n\n[transfer]\n%s = ['%s']\n" % (
@@ -268,12 +272,12 @@ def transfer_with_phone(v, build, direction):
     got = ''
     for _ in range(80):
         time.sleep(3)
-        got = (x('c1', 'sha256sum %s 2>/dev/null' % dst) if direction == 'down' else sh('sha256sum %s 2>/dev/null' % dst)).split(' ')[0]
+        got = (x('c1', 'sha256sum %s 2>/dev/null' % dst) if direction == 'down' else sh('sha256sum %s/up.bin 2>/dev/null' % PHONE_DIR)).split(' ')[0]
         if got:
             break
     if got and got != SHA32:
         time.sleep(3)
-        got = (x('c1', 'sha256sum %s' % dst) if direction == 'down' else sh('sha256sum %s' % dst)).split(' ')[0]
+        got = (x('c1', 'sha256sum %s' % dst) if direction == 'down' else sh('sha256sum %s/up.bin' % PHONE_DIR)).split(' ')[0]
     text = x('c1', CTL_LOGS)
     check('%s phone as host, Linux %s controller: 32 MiB %s the phone' % (build, v, 'from' if direction == 'down' else 'to'),
           got == SHA32 and transport(text) == 'WebRTC',
@@ -293,6 +297,7 @@ def session_from_phone(peer, v, build):
     time.sleep(2)
     sh('logcat -c')
     before = phone_logs()
+    h0 = count(x(peer, HOST_LOGS), 'Connection opened')
     v0, t0, l0 = count(before, 'Received first video frame'), count(before, 'used to establish'), count(before, LOST)
     sh('monkey -p %s -c android.intent.category.LAUNCHER 1' % PKG)
     time.sleep(12)
@@ -318,7 +323,8 @@ def session_from_phone(peer, v, build):
     text = phone_logs()
     tr = transport(text) if count(text, 'used to establish') > t0 else 'none'
     check('%s phone as controller, Linux %s host: session' % (build, v), video and tr == 'WebRTC' and count(text, LOST) == lost0,
-          'video=%s transport=%s lost in 20 s=%d' % (video, tr, count(text, LOST) - lost0))
+          'video=%s transport=%s lost in 20 s=%d; the host opened %d connection' % (
+              video, tr, count(text, LOST) - lost0, count(x(peer, HOST_LOGS), 'Connection opened') - h0))
     sh('am force-stop ' + PKG)
     time.sleep(8)
 
@@ -362,6 +368,8 @@ def variant(build):
     log('  late INIT errors on the phone: %d' % count(text, 'chunkInit received in state'))
 
 
+for h in ('h1', 'h5'):
+    xd(h, 'exec python3 /work/e2e/anim.py /work/run/anim-%s.log 50 1' % h)
 SHA32 = hashlib.sha256(open(D + '/data/f32.bin', 'rb').read()).hexdigest()
 adb('wait-for-device')
 log('Android %s, API %s, %s' % (sh('getprop ro.build.version.release').strip(), sh('getprop ro.build.version.sdk').strip(),
