@@ -15,6 +15,7 @@ env:
   NIGHTLY_RUN: "52193374264"
   OLD_DEB: https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb
   OLD_DEB_SHA256: 351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f
+  OLD_MSI_SHA256: ce62a2b8a9071c295eb7a8661854005caeca502a27d99fee377ebc5e775efa8b
 
 jobs:
   plan:
@@ -22,6 +23,7 @@ jobs:
     outputs:
       lx: ${{ steps.p.outputs.lx }}
       wan: ${{ steps.p.outputs.wan }}
+      win: ${{ steps.p.outputs.win }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -30,6 +32,7 @@ jobs:
         run: |
           echo "lx=$(sed -n 2p e2e/sp/RUN-TEST)" >> "$GITHUB_OUTPUT"
           echo "wan=$(sed -n 3p e2e/sp/RUN-TEST)" >> "$GITHUB_OUTPUT"
+          echo "win=$(sed -n 4p e2e/sp/RUN-TEST)" >> "$GITHUB_OUTPUT"
 
   lx:
     name: ${{ matrix.n }}
@@ -75,11 +78,11 @@ jobs:
 
       - name: Transfers
         run: |
-          set -a; eval "$(sed -n '4,$p' e2e/sp/RUN-TEST)"; set +a
+          set -a; eval "$(sed -n '5,$p' e2e/sp/RUN-TEST)"; set +a
           S="$RUNNER_TEMP/s/secret.txt"; W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"
           case "${{ matrix.n }}" in
-          lx*) bash e2e/sp/h/lx.sh "$S" "$W" "$O";;
-          *) bash e2e/sp/h/wan.sh "$S" "$W" "$O" "${{ matrix.n }}";;
+          lx*) bash e2e/sp/h/lx2.sh "$S" "$W" "$O";;
+          *) bash e2e/sp/h/wan2.sh "$S" "$W" "$O" "${{ matrix.n }}";;
           esac
 
       - name: Seal
@@ -140,11 +143,11 @@ jobs:
 
       - name: Transfers
         run: |
-          set -a; eval "$(sed -n '4,$p' e2e/sp/RUN-TEST)"; set +a
+          set -a; eval "$(sed -n '5,$p' e2e/sp/RUN-TEST)"; set +a
           S="$RUNNER_TEMP/s/secret.txt"; W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"
           case "${{ matrix.n }}" in
-          lx*) bash e2e/sp/h/lx.sh "$S" "$W" "$O";;
-          *) bash e2e/sp/h/wan.sh "$S" "$W" "$O" "${{ matrix.n }}";;
+          lx*) bash e2e/sp/h/lx2.sh "$S" "$W" "$O";;
+          *) bash e2e/sp/h/wan2.sh "$S" "$W" "$O" "${{ matrix.n }}";;
           esac
 
       - name: Seal
@@ -152,6 +155,69 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/out"
           bash e2e/sp/secret.sh seal "$RUNNER_TEMP/out" "$RUNNER_TEMP/sealed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-${{ matrix.n }}
+          path: ${{ runner.temp }}/sealed
+          retention-days: 2
+
+  win:
+    name: ${{ matrix.n }}
+    needs: [plan, wan]
+    if: always() && needs.plan.outputs.win != '[]'
+    runs-on: windows-2022
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        n: ${{ fromJSON(needs.plan.outputs.win) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Key for the secret
+        run: bash e2e/sp/secret.sh keygen "$(cygpath -u "$RUNNER_TEMP")/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-${{ matrix.n }}
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Builds
+        run: |
+          set -euo pipefail
+          B=$(head -1 e2e/sp/RUN-TEST | tr -d '\r'); T="$(cygpath -u "$RUNNER_TEMP")"
+          curl -fsSL -o "$T/old.msi" https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.msi
+          echo "$OLD_MSI_SHA256  $T/old.msi" | sha256sum -c -
+          gh run download "$NIGHTLY_RUN" -R "$GITHUB_REPOSITORY" -n rustdesk-unsigned-windows-x86_64 -D "$T/new"
+          gh run download "$B" -R "$GITHUB_REPOSITORY" -n dll-sp -D "$T/dll"
+
+      - name: Wait for the secret
+        run: |
+          S="$(cygpath -u "$RUNNER_TEMP")/s"
+          bash e2e/sp/secret.sh wait "$S" "${{ matrix.n }}"
+          while IFS= read -r l; do l=$(printf %s "$l" | tr -d '\r'); [ -n "$l" ] && echo "::add-mask::$l"; done < "$S/secret.txt"
+
+      - name: Transfers
+        shell: powershell
+        env:
+          RD_TAG: ${{ matrix.n }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File e2e/sp/win.ps1
+
+      - name: Seal
+        if: always()
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          mkdir -p "$T/out"
+          bash e2e/sp/secret.sh seal "$T/out" "$T/sealed"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
