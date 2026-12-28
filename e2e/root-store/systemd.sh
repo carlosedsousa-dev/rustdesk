@@ -168,6 +168,25 @@ many() {
   done
 }
 
+# --install-service alone, with every core busy.
+loaded() {
+  local STDIN i on n l
+  seed; svc_off
+  for STDIN in open eof open eof; do
+    say "== 60 x --install-service, sudo -E, all cores busy, terminal input: $STDIN =="
+    on=0; n=0; rm -rf $H/.local/share/logs; l=""
+    for i in $(seq 1 $(($(nproc) * 4))); do yes >/dev/null & l="$l $!"; done
+    for i in $(seq 1 60); do
+      systemctl disable -q $SVC; systemctl stop $SVC; pkill -9 -x rustdesk; systemctl reset-failed $SVC 2>/dev/null
+      keep --install-service >/dev/null 2>&1
+      [ "$(systemctl is-enabled $SVC)" = enabled ] && on=$((on + 1)); [ -n "$(rooted)" ] && n=$((n + 1))
+      chown -R $N:$N $C $H/.local
+    done
+    kill $l; wait $l 2>/dev/null
+    say "service enabled: $on of 60 | commands that left something of root's: $n of 60 | how the privileged child ended: $(find $H/.local /root/.local -name '*.log' -newer $W/never -exec cat {} + 2>/dev/null | grep -oE 'waitpid status: Ok\((Exited\(Pid\([0-9]+\), -?[0-9]+|Signaled\(Pid\([0-9]+\), [A-Z]+)' | sed -E 's/Pid\([0-9]+\), //; s/waitpid status: Ok\(//' | sort | uniq -c | tr '\n' ';')"
+  done
+}
+
 # --option allow-websocket starts a network test in the background, which stores its result itself,
 # maybe while the command exits. The result differs from the stored one only the first time.
 nat_store() {
@@ -186,5 +205,5 @@ nat_store() {
   done
 }
 
-for s in ${ONLY:-many install_service}; do echo "=========== $(date +%T) $s"; ($s); done
+for s in ${ONLY:-loaded}; do echo "=========== $(date +%T) $s"; ($s); done
 svc_off
