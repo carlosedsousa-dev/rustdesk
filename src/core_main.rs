@@ -248,6 +248,13 @@ pub fn core_main() -> Option<CoreMainAction> {
         } else {
             None
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if is_user_main_ipc_scope_cli_command(&args)
+            || ["--install-service", "--uninstall-service", "--import-config"]
+                .contains(&args[0].as_str())
+        {
+            crate::platform::user_files::give_back_at_exit();
+        }
 
         #[cfg(windows)]
         {
