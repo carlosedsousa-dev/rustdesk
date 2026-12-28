@@ -1,5 +1,5 @@
 52266803235
+["lx5","lx6"]
 []
-["w4","w5","w6"]
 []
-ROUNDS=8
+ROUNDS=6; MB=32; LMODES="0 1 1s8"; RMEMS=small; RECVS="r155 buf"; LPATHS="jitmild jit jitloss loss"

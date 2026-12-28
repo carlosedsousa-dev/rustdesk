@@ -25,6 +25,10 @@ host() { for c in ca ha; do X $c "pkill -9 -x rustdesk; true" 2> /dev/null; done
 path() { for c in ha ca; do R $c "tc qdisc del dev eth0 root 2>/dev/null; true"; done; docker update --cpu-period 5000 --cpu-quota 20000 ha > /dev/null
   case $1 in
   lan) ;;
+  jit) for c in ha ca; do R $c "tc qdisc add dev eth0 root netem delay 20ms 5ms limit 20000"; done;;
+  jitmild) for c in ha ca; do R $c "tc qdisc add dev eth0 root netem delay 20ms 0.3ms limit 20000"; done;;
+  jitloss) for c in ha ca; do R $c "tc qdisc add dev eth0 root netem delay 50ms 10ms loss 3% limit 20000"; done;;
+  loss) for c in ha ca; do R $c "tc qdisc add dev eth0 root netem delay 50ms loss 1% limit 20000"; done;;
   fast) for c in ha ca; do R $c "tc qdisc add dev eth0 root netem delay 15ms limit 20000"; done;;
   slow) for c in ha ca; do R $c "tc qdisc add dev eth0 root netem delay 15ms limit 20000"; done; docker update --cpu-period 5000 --cpu-quota ${QUOTA:-3500} ha > /dev/null;;
   bott) R ha "tc qdisc add dev eth0 root netem delay 15ms limit 20000"
@@ -54,8 +58,8 @@ if [ "${1:-}" = never ]; then exit; fi
 rmem() { RM=$1; case $1 in small) n=212992;; big) n=1048576;; esac; sudo sysctl -q -w net.core.rmem_max=$n net.core.rmem_default=$n; echo "rmem $1: $(cat /proc/sys/net/core/rmem_default) in the host container: $(R ha 'cat /proc/sys/net/core/rmem_default 2>/dev/null || echo not-shown')"; }
 uname -r
 for r in $(seq $ROUNDS); do
-  for w in $([ $((r % 2)) = 1 ] && echo small big || echo big small); do rmem $w
-    for h in $([ $((r % 2)) = 1 ] && echo r155 new buf || echo buf new r155); do
+  for w in ${RMEMS:-$([ $((r % 2)) = 1 ] && echo small big || echo big small)}; do rmem $w
+    for h in ${RECVS:-$([ $((r % 2)) = 1 ] && echo r155 new buf || echo buf new r155)}; do
       host $h
       for p in $PATHS; do path $p; M=($MODES); for i in $(seq 0 $((${#M[@]} - 1))); do send ${M[$(( (i + r) % ${#M[@]} ))]} $r; done; done
       [ $r = 1 ] && [ $h != r155 ] && X ha "cat \$(find \$HOME/.local/share/logs/RustDesk -name '*.log') | grep -a -o 'SPBUF.*' | sort | uniq -c"
