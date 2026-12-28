@@ -21,7 +21,9 @@ $rng = [Security.Cryptography.RandomNumberGenerator]::Create(); $buf = New-Objec
 $fs = [IO.File]::Create('C:\rd-src\up.bin'); for ($i = 0; $i -lt 8; $i++) { $rng.GetBytes($buf); $fs.Write($buf, 0, $buf.Length) }; $fs.Close()
 $upsha = (Get-FileHash C:\rd-src\up.bin -Algorithm SHA256).Hash.Substring(0, 16).ToLower()
 $rtt = 9999; for ($i = 0; $i -lt 7; $i++) { $c = New-Object Net.Sockets.TcpClient; $w = [Diagnostics.Stopwatch]::StartNew(); $c.Connect($ip, 48117); $ms = $w.Elapsed.TotalMilliseconds; $c.Close(); if ($ms -lt $rtt) { $rtt = $ms } }
-"$tag cpu=$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) cpus=$env:NUMBER_OF_PROCESSORS tcp_connect_ms=$([math]::Round($rtt, 1)) source=$upsha" | Tee-Object -Append "$out\xfer.txt"
+$line0 = "$tag cpu=$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) cpus=$env:NUMBER_OF_PROCESSORS tcp_connect_ms=$([math]::Round($rtt, 1)) source=$upsha"
+function Out-Line { process { Write-Output $_; [IO.File]::AppendAllText("$out\xfer.txt", "$_`n", $utf8) } }
+$line0 | Out-Line
 $nic = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' } | Sort-Object { $_.GetIPStatistics().BytesReceived } -Descending | Select-Object -First 1
 function Sent { $nic.GetIPStatistics().BytesSent }
 function UdpErr { $g = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetUdpIPv4Statistics(); $g.IncomingDatagramsWithErrors + $g.IncomingDatagramsDiscarded }
@@ -37,7 +39,7 @@ function Xfer($name, $hostName, $dir, $app, $mode, $buffer) {
     [IO.File]::WriteAllText("$root\config\peers\$id.toml", "[info]`nusername = 'ubuntu'`nhostname = 'host'`nplatform = 'Linux'`n`n[transfer]`n$jobs = ['$job']`n", $utf8)
     $env:RD_SP = $mode; if ($buffer) { $env:RD_SP_RCVBUF = $buffer } else { Remove-Item Env:RD_SP_RCVBUF -ErrorAction SilentlyContinue }
     $exe = if ($app -eq 'r155') { $old } else { $new }
-    $e0 = UdpErr; $i0 = UdpIn; $x0 = Sent
+    $e0 = UdpErr; $i0 = UdpIn; $x0 = Sent; $a = $x0
     Start-Process $exe -ArgumentList '--file-transfer', $id, '--password', $pw -WorkingDirectory (Split-Path $exe) | Out-Null
     $w = [Diagnostics.Stopwatch]::StartNew(); $t0 = $null; $secs = 'none'; $sha = '-'
     if ($dir -eq 'down') {
@@ -59,11 +61,11 @@ function Xfer($name, $hostName, $dir, $app, $mode, $buffer) {
     $sb = Logs 'SPBUF' | Select-Object -Last 1; $sb = if ($sb -and $sb.Line -match 'SPBUF (.*)$') { $Matches[1].Trim().Replace(' ', ',') } else { '-' }
     $disc = @(Logs 'discarded duplicated packet').Count
     $sp = Logs 'SPSTAT' | Select-Object -Last 1; $sp = if ($sp -and $sp.Line -match '(fr=\d+ t3=\d+ dup=\d+ srtt=\d+)') { $Matches[1] } else { '' }
-    "xfer name=$n host=$hostName dir=$dir send=$mode ctl=$app$(if ($buffer) {'+buf'}) transport=$tr secs=$secs sha=$sha udperr=$($e1 - $e0) udpin=$($i1 - $i0) discarded_here=$disc buf=$sb sent_mib=$([math]::Round(($a - $x0) / 1MB)) $sp" | Tee-Object -Append "$out\xfer.txt"
+    "xfer name=$n host=$hostName dir=$dir send=$mode ctl=$app$(if ($buffer) {'+buf'}) transport=$tr secs=$secs sha=$sha udperr=$($e1 - $e0) udpin=$($i1 - $i0) discarded_here=$disc buf=$sb sent_mib=$([math]::Round(($a - $x0) / 1MB)) $sp" | Out-Line
 }
 for ($r = 1; $r -le $rounds; $r++) {
     $k = @('r155', 'new', 'buf'); $m = @('0', '1'); if ($r % 2 -eq 0) { [array]::Reverse($k); [array]::Reverse($m) }
-    foreach ($a in $k) { foreach ($v in $m) { switch ($a) { 'r155' { Xfer "down-r155-$v-$r" "sp$v" 'down' 'r155' $v $null } 'new' { Xfer "down-new-$v-$r" "sp$v" 'down' 'sp' '1' $null } 'buf' { Xfer "down-buf-$v-$r" "sp$v" 'down' 'sp' '1' '4194304' } } } }
+    foreach ($app0 in $k) { foreach ($v in $m) { switch ($app0) { 'r155' { Xfer "down-r155-$v-$r" "sp$v" 'down' 'r155' $v $null } 'new' { Xfer "down-new-$v-$r" "sp$v" 'down' 'sp' '1' $null } 'buf' { Xfer "down-buf-$v-$r" "sp$v" 'down' 'sp' '1' '4194304' } } } }
     foreach ($h in 'r155', 'sb1') { foreach ($v in $m) { Xfer "up-$h-$v-$r" $h 'up' 'sp' $v $null } }
 }
 "transfers: $(@(Select-String -Path "$out\xfer.txt" -Pattern '^xfer').Count), over WebRTC: $(@(Select-String -Path "$out\xfer.txt" -Pattern 'transport=WebRTC').Count)"
