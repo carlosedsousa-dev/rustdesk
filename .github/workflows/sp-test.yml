@@ -1,0 +1,161 @@
+# Throwaway: transfers with the build of sp.yml (its run id is in e2e/sp/RUN-TEST). See there.
+name: send path transfers
+
+on:
+  push:
+    branches: [e2e/sp-runner]
+    paths: [e2e/sp/RUN-TEST]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  NIGHTLY_RUN: "52193374264"
+  OLD_DEB: https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb
+  OLD_DEB_SHA256: 351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      lx: ${{ steps.p.outputs.lx }}
+      wan: ${{ steps.p.outputs.wan }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - id: p
+        run: |
+          echo "lx=$(sed -n 2p e2e/sp/RUN-TEST)" >> "$GITHUB_OUTPUT"
+          echo "wan=$(sed -n 3p e2e/sp/RUN-TEST)" >> "$GITHUB_OUTPUT"
+
+  lx:
+    name: ${{ matrix.n }}
+    needs: plan
+    if: needs.plan.outputs.lx != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        n: ${{ fromJSON(needs.plan.outputs.lx) }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Key for the secret
+        run: bash e2e/sp/secret.sh keygen "$RUNNER_TEMP/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-${{ matrix.n }}
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Builds
+        run: |
+          set -euo pipefail
+          B=$(head -1 e2e/sp/RUN-TEST); W="$RUNNER_TEMP/w"; mkdir -p "$W/app-r155" "$W/app-sp"
+          curl -fsSL -o "$W/old.deb" "$OLD_DEB"; echo "$OLD_DEB_SHA256  $W/old.deb" | sha256sum -c -
+          dpkg-deb -x "$W/old.deb" "$W/app-r155"
+          gh run download "$NIGHTLY_RUN" -R "$GITHUB_REPOSITORY" -n rustdesk-1.5.5-x86_64.deb -D "$W/ci"
+          gh run download "$B" -R "$GITHUB_REPOSITORY" -n lib-sp -D "$W/l"
+          dpkg-deb -x "$(find "$W/ci" -name '*.deb' | head -1)" "$W/app-sp"
+          cp -f "$W/l/librustdesk-sp.so" "$W/app-sp/usr/share/rustdesk/lib/librustdesk.so"
+          sha256sum "$W"/app-*/usr/share/rustdesk/lib/librustdesk.so | cut -c1-16
+
+      - name: Wait for the secret
+        run: |
+          set -euo pipefail
+          bash e2e/sp/secret.sh wait "$RUNNER_TEMP/s" "${{ matrix.n }}"
+          while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done < "$RUNNER_TEMP/s/secret.txt"
+
+      - name: Transfers
+        run: |
+          set -a; eval "$(sed -n '4,$p' e2e/sp/RUN-TEST)"; set +a
+          S="$RUNNER_TEMP/s/secret.txt"; W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"
+          case "${{ matrix.n }}" in
+          lx*) bash e2e/sp/h/lx.sh "$S" "$W" "$O";;
+          *) bash e2e/sp/h/wan.sh "$S" "$W" "$O" "${{ matrix.n }}";;
+          esac
+
+      - name: Seal
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          bash e2e/sp/secret.sh seal "$RUNNER_TEMP/out" "$RUNNER_TEMP/sealed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-${{ matrix.n }}
+          path: ${{ runner.temp }}/sealed
+          retention-days: 2
+
+  wan:
+    name: ${{ matrix.n }}
+    needs: plan
+    if: needs.plan.outputs.wan != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        n: ${{ fromJSON(needs.plan.outputs.wan) }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Key for the secret
+        run: bash e2e/sp/secret.sh keygen "$RUNNER_TEMP/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-${{ matrix.n }}
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Builds
+        run: |
+          set -euo pipefail
+          B=$(head -1 e2e/sp/RUN-TEST); W="$RUNNER_TEMP/w"; mkdir -p "$W/app-r155" "$W/app-sp"
+          curl -fsSL -o "$W/old.deb" "$OLD_DEB"; echo "$OLD_DEB_SHA256  $W/old.deb" | sha256sum -c -
+          dpkg-deb -x "$W/old.deb" "$W/app-r155"
+          gh run download "$NIGHTLY_RUN" -R "$GITHUB_REPOSITORY" -n rustdesk-1.5.5-x86_64.deb -D "$W/ci"
+          gh run download "$B" -R "$GITHUB_REPOSITORY" -n lib-sp -D "$W/l"
+          dpkg-deb -x "$(find "$W/ci" -name '*.deb' | head -1)" "$W/app-sp"
+          cp -f "$W/l/librustdesk-sp.so" "$W/app-sp/usr/share/rustdesk/lib/librustdesk.so"
+          sha256sum "$W"/app-*/usr/share/rustdesk/lib/librustdesk.so | cut -c1-16
+
+      - name: Wait for the secret
+        run: |
+          set -euo pipefail
+          bash e2e/sp/secret.sh wait "$RUNNER_TEMP/s" "${{ matrix.n }}"
+          while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done < "$RUNNER_TEMP/s/secret.txt"
+
+      - name: Transfers
+        run: |
+          set -a; eval "$(sed -n '4,$p' e2e/sp/RUN-TEST)"; set +a
+          S="$RUNNER_TEMP/s/secret.txt"; W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"
+          case "${{ matrix.n }}" in
+          lx*) bash e2e/sp/h/lx.sh "$S" "$W" "$O";;
+          *) bash e2e/sp/h/wan.sh "$S" "$W" "$O" "${{ matrix.n }}";;
+          esac
+
+      - name: Seal
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          bash e2e/sp/secret.sh seal "$RUNNER_TEMP/out" "$RUNNER_TEMP/sealed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-${{ matrix.n }}
+          path: ${{ runner.temp }}/sealed
+          retention-days: 2
