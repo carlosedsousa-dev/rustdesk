@@ -1,136 +1,64 @@
-# Throwaway: the root commands not tested yet (--set-id, --install-service, --uninstall-service
-# with the real systemd), on builds that exist already. Nothing is built, signed or published. Logs
-# leave the runner only encrypted.
-#   base: the nightly build of master 8cf22665d.
-#   pr:   the same master with the fix, built by run 52226574107.
-name: Root give back, the rest (e2e)
+# Throwaway: the macOS deployment script of the documentation, word for word, with the latest
+# release (which it downloads) and with the fix. Nothing is built, signed or published, and only
+# the summary leaves the runner.
+name: Documented deployment script (e2e)
 
 on:
   push:
-    branches: [e2e/root-give-back-rest]
+    branches: [e2e/root-give-back-doc]
     paths: [e2e/root-store/GO]
 
 permissions:
   contents: read
   actions: read
 
-env:
-  PR_RUN: "52226574107"
-  # Uploaded on 2026-12-28 by the nightly run on 8cf22665d.
-  ASSET: rustdesk-1.5.5-aarch64.dmg
-  ASSET_SHA256: 14456c71eb9abc71eb61ea53d191a440ad8751b8a452df3978396d24d50546fe
-  DEB: rustdesk-1.5.5-x86_64.deb
-  DEB_SHA256: 00007268b5628ffb7b580d92955e7bfc3ebd67ce4b345c5d3e5d6936468596d7
-
 jobs:
-  mac:
+  doc:
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, pr]
+        include:
+          - name: release
+            mode: release
+            plan: "idle asis 10 3;idle getid 5 2"
+          - name: fix-idle
+            mode: fix
+            plan: "idle asis 20 3;idle getid 20 3;idle slow 5 2;idle both 5 2"
+          - name: fix-load
+            mode: fix
+            plan: "load asis 20 2;load getid 20 2"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
 
-      - name: Get the nightly build of master
-        if: matrix.variant == 'base'
-        run: |
-          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/rd"
-          cd "$RUNNER_TEMP/dl"
-          curl -fsSL -o "$ASSET" "https://github.com/rustdesk/rustdesk/releases/download/nightly/$ASSET"
-          echo "$ASSET_SHA256  $ASSET" | shasum -a 256 -c -
-          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mnt" "$ASSET"
-          ditto "$RUNNER_TEMP/mnt/RustDesk.app" "$RUNNER_TEMP/rd/RustDesk.app"
-          hdiutil detach "$RUNNER_TEMP/mnt"
-
       - name: Get the build with the fix
-        if: matrix.variant == 'pr'
+        if: matrix.mode == 'fix'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: rustdesk-macos-aarch64-pr
           path: ${{ runner.temp }}/dl
-          run-id: ${{ env.PR_RUN }}
+          run-id: "52226574107"
           github-token: ${{ github.token }}
 
       - name: Unpack it
-        if: matrix.variant == 'pr'
+        if: matrix.mode == 'fix'
         run: |
           mkdir -p "$RUNNER_TEMP/rd"
           ditto -x -k "$RUNNER_TEMP/dl/RustDesk.app.zip" "$RUNNER_TEMP/rd"
-          ls "$RUNNER_TEMP/rd"
 
-      - name: Run the scenarios
-        run: bash e2e/root-store/run.sh "$RUNNER_TEMP/rd/RustDesk.app" ${{ matrix.variant }}
+      - name: Run the documented script
+        env:
+          PLAN: ${{ matrix.plan }}
+        run: |
+          echo "$PLAN" | tr ';' '\n' >"$RUNNER_TEMP/plan"
+          bash e2e/root-store/doc.sh ${{ matrix.mode }} "$RUNNER_TEMP/rd/RustDesk.app" "$RUNNER_TEMP/plan"
 
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rest-mac-${{ matrix.variant }}
-          path: |
-            ${{ runner.temp }}/rgate/out/summary.txt
-            ${{ runner.temp }}/rgate/out/logs.tar.enc
-            ${{ runner.temp }}/rgate/out/logs.key.enc
-          retention-days: 3
-
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [base, pr]
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          persist-credentials: false
-
-      - name: Get the library with the fix
-        if: matrix.variant == 'pr'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: librustdesk-linux-x86_64-pr
-          path: ${{ runner.temp }}/lib
-          run-id: ${{ env.PR_RUN }}
-          github-token: ${{ github.token }}
-
-      - name: User, display, session and a local rendezvous server
-        run: |
-          # Runners must not register on the public server.
-          printf '127.0.0.1 admin.rustdesk.com rs-ny.rustdesk.com rs-sg.rustdesk.com rs-cn.rustdesk.com rs-na.rustdesk.com\n::1 admin.rustdesk.com rs-ny.rustdesk.com\n' | sudo tee -a /etc/hosts >/dev/null
-          sudo useradd -m -u 2000 -s /bin/bash e2eu
-          echo 'e2eu ALL=(ALL) NOPASSWD:SETENV: ALL' | sudo tee /etc/sudoers.d/e2eu >/dev/null
-          sudo chmod 440 /etc/sudoers.d/e2eu
-          sudo install -d -o e2eu -g e2eu -m 700 /run/user/2000
-          sudo mkdir -p /tmp/w
-          sudo install -m 755 e2e/root-store/loginctl.sh /usr/bin/loginctl
-          sudo apt-get update -y >/dev/null
-          sudo apt-get install -y --no-install-recommends xvfb x11-utils dbus-x11 >/dev/null
-          sudo systemd-run --unit e2e-xvfb Xvfb :9 -screen 0 1280x800x24 -ac
-          sudo systemd-run --unit e2e-rdz python3 "$PWD/e2e/root-store/rdz.py" /tmp/w/rdz.jsonl nohttp
-
-      - name: Install the package
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL -o "$DEB" "https://github.com/rustdesk/rustdesk/releases/download/nightly/$DEB"
-          echo "$DEB_SHA256  $DEB" | sha256sum -c -
-          sudo apt-get install -y "./$DEB" >/dev/null
-          sudo systemctl stop rustdesk
-          if [ -f lib/librustdesk.so ]; then
-            sudo install -m 644 lib/librustdesk.so /usr/share/rustdesk/lib/librustdesk.so
-          fi
-          systemctl cat rustdesk
-
-      - name: Run the scenarios
-        run: |
-          sudo cp -r e2e/root-store /opt/e2e
-          cd / && sudo bash /opt/e2e/systemd.sh ${{ matrix.variant }} /opt/e2e
-
-      - if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rest-linux-${{ matrix.variant }}
-          path: /tmp/w/summary.txt
+          name: doc-${{ matrix.name }}
+          path: ${{ runner.temp }}/rgate/out/summary.txt
           retention-days: 3
